@@ -19,31 +19,46 @@ metadata:
 spec:
   replicas: 1
   selector:
-    matchLabels:
-      app: mlflow
+    matchLabels: {app: mlflow}
   template:
     metadata:
-      labels:
-        app: mlflow
+      labels: {app: mlflow}
     spec:
+      volumes:
+        - name: artifacts
+          persistentVolumeClaim:
+            claimName: mlflow-artifacts
+        - name: shared-libs
+          emptyDir: {}                  # Temporary volume shared between init and main containers
+      initContainers:
+        - name: install-deps
+          image: python:3.11-slim
+          # Install the Postgres driver into the shared volume, not the main image
+          command: ["pip", "install", "--no-cache-dir", "psycopg2-binary", "--target", "/opt/mlflow-libs"]
+          volumeMounts:
+            - name: shared-libs
+              mountPath: /opt/mlflow-libs
       containers:
         - name: mlflow
           image: ghcr.io/mlflow/mlflow:v3.15.1
+          env:
+            # Tell Python to look for the driver in the shared volume
+            - name: PYTHONPATH
+              value: "/opt/mlflow-libs"
           command: ["mlflow", "server"]
           args:
             - --host=0.0.0.0
             - --port=5000
+            # Note: using the discovered DNS name from Phase 2
             - --backend-store-uri=postgresql://postgres:mlflow-feast@postgres-postgresql.data.svc.cluster.local:5432/mlflow
             - --default-artifact-root=/artifacts
           volumeMounts:
             - name: artifacts
               mountPath: /artifacts
+            - name: shared-libs
+              mountPath: /opt/mlflow-libs
           ports:
             - containerPort: 5000
-      volumes:
-        - name: artifacts
-          persistentVolumeClaim:
-            claimName: mlflow-artifacts
 ---
 apiVersion: v1
 kind: Service
@@ -51,8 +66,7 @@ metadata:
   name: mlflow
   namespace: data
 spec:
-  selector:
-    app: mlflow
+  selector: {app: mlflow}
   ports:
     - port: 5000
       targetPort: 5000
