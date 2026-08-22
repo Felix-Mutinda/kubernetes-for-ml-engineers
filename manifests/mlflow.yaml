@@ -44,7 +44,7 @@ spec:
           env:
             # Tell Python to look for the driver in the shared volume
             - name: PYTHONPATH
-              value: "/opt/mlflow-libs"
+              value: "/opt/mlflow-libs:$PYTHONPATH"
           command: ["mlflow", "server"]
           args:
             - --host=0.0.0.0

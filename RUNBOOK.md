@@ -290,6 +290,7 @@ kubectl apply -f manifests/mlflow.yaml
 The manifest (shipped in the repo at `manifests/mlflow.yaml`):
 
 ```yaml
+# MLflow server, Postgres-backed, PVC artifacts
 apiVersion: v1
 kind: PersistentVolumeClaim
 metadata:
@@ -315,23 +316,41 @@ spec:
     metadata:
       labels: {app: mlflow}
     spec:
-      containers:
-        - name: mlflow
-          image: ghcr.io/mlflow/mlflow:v3.15.1
-          command: ["mlflow", "server"]
-          args:
-            - --host=0.0.0.0
-            - --port=5000
-            - --backend-store-uri=postgresql://postgres:mlflow-feast@postgres-postgresql.data.svc.cluster.local:5432/mlflow
-            - --default-artifact-root=/artifacts
-          volumeMounts:
-            - {name: artifacts, mountPath: /artifacts}
-          ports:
-            - containerPort: 5000
       volumes:
         - name: artifacts
           persistentVolumeClaim:
             claimName: mlflow-artifacts
+        - name: shared-libs
+          emptyDir: {}                  # Temporary volume shared between init and main containers
+      initContainers:
+        - name: install-deps
+          image: ghcr.io/mlflow/mlflow:v3.15.1 # MUST match the main container image
+          # Install the Postgres driver into the shared volume, not the main image
+          command: ["pip", "install", "--no-cache-dir", "psycopg2-binary", "--target", "/opt/mlflow-libs"]
+          volumeMounts:
+            - name: shared-libs
+              mountPath: /opt/mlflow-libs
+      containers:
+        - name: mlflow
+          image: ghcr.io/mlflow/mlflow:v3.15.1
+          env:
+            # Tell Python to look for the driver in the shared volume
+            - name: PYTHONPATH
+              value: "/opt/mlflow-libs:$PYTHONPATH"
+          command: ["mlflow", "server"]
+          args:
+            - --host=0.0.0.0
+            - --port=5000
+            # Note: using the discovered DNS name from Phase 2
+            - --backend-store-uri=postgresql://postgres:mlflow-feast@postgres-postgresql.data.svc.cluster.local:5432/mlflow
+            - --default-artifact-root=/artifacts
+          volumeMounts:
+            - name: artifacts
+              mountPath: /artifacts
+            - name: shared-libs
+              mountPath: /opt/mlflow-libs
+          ports:
+            - containerPort: 5000
 ---
 apiVersion: v1
 kind: Service
@@ -352,7 +371,18 @@ spec:
 # /artifacts PVC = model files live on the VM disk, not inside the container.
 ```
 
-Watch your Deployment's pod (the `-l` flag selects by label):
+**Why an InitContainer?** The official MLflow image doesn't ship with Postgres drivers to keep it lightweight. Instead of building and pushing a custom image (which requires a registry), we use an `initContainer`. It runs *once* before the main pod starts, installs the driver into a shared `emptyDir` volume, and exits. The main MLflow container then reads the driver from that volume via `PYTHONPATH`. This is a production-grade pattern that keeps the main image immutable.
+
+> **Note:** Why use the exact same image for the `initContainer`? 
+> Packages like `psycopg2-binary` contain compiled C extensions. C extensions 
+> are strictly tied to the Python version they were built for. If you use a 
+> `python:3.11` image to install dependencies for a `python:3.10` application, 
+> the app will fail to load them. Using the same base image for both guarantees 
+> ABI (Application Binary Interface) compatibility.
+
+Watch your Deployment's pod. You will see the `install-deps` container run to completion, then the `mlflow` container start (the `-l` flag selects by label):
+
+
 
 ```
 kubectl get pods -n data -l app=mlflow -w
@@ -373,3 +403,134 @@ curl -s -o /dev/null -w "%{http_code}\n" localhost:5000
 Expected: `200`. Optional: on your host browser, open `http://<VM-IP>:5000` (IP from `multipass list`) - an empty MLflow UI. Phase 6 fills it.
 
 **Gate:** `200` from curl, or the UI in your browser. Tracking and a registry now exist, backed by Postgres.
+
+## Phase 4 - Kubeflow Pipelines (the orchestrator)
+
+We are installing the official **development flavor** of Kubeflow Pipelines (KFP). 
+This sequence is taken directly from the [official Kubeflow installation docs](https://www.kubeflow.org/docs/components/pipelines/operator-guides/installation/). 
+It excludes heavy production components (Istio, Dex, multi-user isolation) to keep the VM 
+footprint under 6 GB. It deploys the pipeline engine, the UI, and **SeaweedFS** (which replaced MinIO in newer KFP versions) for artifact storage.
+
+### The MicroK8s Snap Bug & Standard `kubectl`
+Before we apply the manifests, we need to address a sharp edge. MicroK8s's bundled `kubectl` 
+crashes when Kustomize tries to `git fetch` remote GitHub URLs due to a C-library (`libpthread`) 
+confinement bug inside the snap environment. 
+
+To install from the official upstream URLs without downloading tarballs, we must install the 
+standard, standalone `kubectl` binary. Because we already exported the cluster credentials 
+to `~/.kube/config` in Phase 2, this new `kubectl` binary will automatically find and use 
+them. No extra setup is required.
+
+Install the standard `kubectl`:
+```bash
+sudo snap install kubectl --classic
+```
+
+### Step 1: Set the release pin
+```bash
+export PIPELINE_VERSION=2.17.0
+```
+
+### Step 2: Deploy cluster-scoped resources (CRDs)
+We use the standard `/snap/bin/kubectl` explicitly to bypass your Phase 1 alias and avoid the snap bug.
+```bash
+/snap/bin/kubectl apply -k "github.com/kubeflow/pipelines/manifests/kustomize/cluster-scoped-resources?ref=$PIPELINE_VERSION"
+```
+
+### Step 3: Wait for the API server to register the CRDs
+This `wait` command prevents the race condition where the workflow controller starts 
+before the `Workflow` custom resource actually exists in the cluster.
+```bash
+/snap/bin/kubectl wait --for condition=established --timeout=60s crd/applications.app.k8s.io
+```
+
+### Step 4: Deploy the lightweight "dev" environment
+```bash
+/snap/bin/kubectl apply -k "github.com/kubeflow/pipelines/manifests/kustomize/env/dev?ref=$PIPELINE_VERSION"
+```
+```
+# This installs the pipeline API, UI, SeaweedFS (for artifacts), and the Argo workflow 
+# controller. It takes 2-3 minutes to pull the images.
+```
+
+### Step 5: Watch and Verify
+Watch the pods come up. Wait until they all reach `Running` or `Completed`:
+```bash
+/snap/bin/kubectl get pods -n kubeflow -w
+```
+
+Once all pods are green, open the UI tunnel. The service is `ml-pipeline-ui` on port 80:
+```bash
+/snap/bin/kubectl port-forward -n kubeflow svc/ml-pipeline-ui 8080:80 --address 0.0.0.0
+```
+
+**Gate:** Open `http://<VM-IP>:8080` in your host browser.
+You should see the fully functional **Kubeflow Pipelines UI**. This is the control plane your 
+pipeline will submit to in Phase 6.
+
+## Phase 5 - Feast and the Feature Pipeline (dbt)
+
+The ML pipeline repository (`fti-continuous-ml`) uses `dbt` to transform raw data into offline features in Postgres, and `Feast` to sync those features into the Redis online store. 
+
+The repository's configuration (`feature_store.yaml` and `dbt/profiles.yml`) is hardcoded to `localhost` to support local developer workflows. Instead of rewriting the repository to use Kubernetes DNS names (which breaks local development), we will use `kubectl port-forward` to bridge the cluster's services to the VM's localhost.
+
+### Step 1: Align the Database
+The repository expects a specific database (`fti_db`) and user (`fti_user`). Create them in the Postgres pod we built in Phase 2:
+
+```bash
+kubectl exec -n data postgres-postgresql-0 -- env PGPASSWORD=mlflow-feast psql -U postgres -c "CREATE USER fti_user WITH PASSWORD 'fti_password';"
+kubectl exec -n data postgres-postgresql-0 -- env PGPASSWORD=mlflow-feast psql -U postgres -c "CREATE DATABASE fti_db OWNER fti_user;"
+```
+
+### Step 2: Bridge the Cluster to Localhost
+Open two background tunnels. The `&` sends them to the background so your terminal remains usable. Your VM's `localhost:5432` and `localhost:6379` now point directly into the Kubernetes cluster:
+
+```bash
+kubectl port-forward -n data svc/postgres-postgresql 5432:5432 &
+kubectl port-forward -n data svc/redis-master 6379:6379 &
+```
+
+### Step 3: Install `uv` and Clone the Repository
+The repository uses `uv` (a fast Python package manager) to manage dependencies.
+
+```bash
+curl -LsSf https://astral.sh/uv/install.sh | sh
+source $HOME/.local/bin/env
+
+git clone https://github.com/Felix-Mutinda/fti-continuous-ml
+cd fti-continuous-ml
+uv sync
+```
+
+### Step 4: Build Offline Features (dbt)
+Ingest the synthetic retail data and run `dbt` to compute the point-in-time-correct rolling window features. Because of our port-forwards, `dbt` connects seamlessly to the Postgres pod.
+
+```bash
+uv run python data/ingest_data.py
+uv run dbt run --project-dir dbt --profiles-dir dbt
+```
+*(Expected: dbt will report `OK` for the feature models).*
+
+### Step 5: Materialize to the Online Store (Feast)
+Tell Feast to read the historical features from Postgres and push the latest values into Redis for low-latency serving.
+
+```bash
+# Register the feature definitions with the local registry
+uv run feast -c feast/ apply
+
+# Materialize the last ~2 years of data into Redis
+uv run feast -c feast/ materialize-incremental $(date -u +"%Y-%m-%dT%H:%M:%S")
+```
+
+### Step 6: Verify the Online Store
+In a second terminal window inside your VM, query Redis directly to prove the features arrived:
+
+```bash
+# Exec into the pod using the microk8s alias
+kubectl exec -n data redis-master-0 -- redis-cli dbsize
+```
+*(Expected: An integer greater than 0. The features are now live in Redis).*
+
+**Gate:** `dbt run` succeeds, `feast apply` succeeds, and `redis-cli dbsize` returns a count > 0. The feature store is fully wired and populated.
+
+***
