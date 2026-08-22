@@ -18,15 +18,19 @@ Create an instance "k4mle"
 
 ```
 multipass launch 22.04 --name k4mle --cpus 4 --memory 6G --disk 40G
+```
+
+
+```
 multipass list
-```
 
-Expected:
+#  Expected:
 
-```
 Name       State    IPv4    Image
 k4mle      Running  10.…    Ubuntu 22.04 LTS
 ```
+
+Launch the shell
 
 ```
 multipass shell k4mle
@@ -37,11 +41,62 @@ prompt. Every command from here on runs in this shell - not your host OS.
 
 ## Phase 1 - MicroK8s
 
+Install MicroK8s inside the VM. Snap is Ubuntu's package system; a channel is a release track:
+
 ```
 sudo snap install microk8s --channel 1.30/stable --classic
+```
+```
+# --classic  : not optional. Confined snaps cannot manage daemons; MicroK8s needs full access.
+# channel pin: deliberate. This runbook was verified against 1.30/stable.
+```
+
+> **Note:** right after install you may see:
+>
+> ```
+> Insufficient permissions to access MicroK8s.
+> ```
+>
+> Your user isn't in the `microk8s` group yet. Fix it once:
+>
+> ```
+> sudo usermod -a -G microk8s ubuntu
+> sudo chown -R ubuntu ~/.kube
+> newgrp microk8s
+> ```
+>
+> `newgrp` reloads group membership in the current shell (a reboot also works).
+> Prefixing `sudo microk8s …` works too if you prefer.
+
+Wait for the control plane (takes up to a minute; the command returns when ready):
+
+```
 microk8s status --wait-ready
+```
+
+Enable the two addons everything later depends on:
+
+```
 microk8s enable dns hostpath-storage
+```
+```
+# dns             : in-cluster DNS. Makes postgres.data.svc.cluster.local resolvable in Phase 2.
+# hostpath-storage: PVCs persist to the VM disk, so data survives pod restarts.
+```
+
+MicroK8s ships its kubectl as `microk8s kubectl`. Give it the standard name:
+
+```
 alias kubectl="microk8s kubectl"
+```
+```
+# The alias lives in this shell session. New shell later? Re-run this line
+# (or add it to ~/.bashrc).
+```
+
+First look at your cluster:
+
+```
 kubectl get nodes
 ```
 
@@ -52,11 +107,269 @@ NAME     STATUS   ROLES    AGE   VERSION
 k4mle    Ready    <none>   …     v1.30.…
 ```
 
-> **Note:** `--classic` is not optional - confined MicroK8s cannot manage
-> its own daemons. `dns` is what makes `postgres.data.svc.cluster.local`
-> resolvable in phase 2; `hostpath-storage` is what makes PVCs persist to the
-> VM's disk. The channel pin is deliberate: this runbook was verified against
-> 1.30/stable.
+**Gate:** `STATUS` is `Ready`. You now own a Kubernetes cluster. Phase 2 puts data services on it.
 
-**Gate:** `kubectl get nodes` prints `Ready`. You now own a Kubernetes
-cluster. Phase 2 puts data services on it.
+## Phase 2 - Postgres and Redis (the data layer)
+
+Helm is the package manager for Kubernetes - `apt` for clusters. A *chart* is a pre-packaged set of manifests:
+
+```
+sudo snap install helm --classic
+
+helm repo add bitnami https://charts.bitnami.com/bitnami
+
+helm repo update
+```
+
+Before using standalone tools like Helm, we need to export MicroK8s's cluster configuration to the standard location (`~/.kube/config`). Without this, tools like Helm will try to connect to a non-existent default cluster at `localhost:8080`:
+
+Export the cluster credentials safely. This creates the directory if it’s missing, prevents overwriting other contexts blindly, and locks down the file permissions:
+
+```bash
+mkdir -p ~/.kube
+microk8s config | tee ~/.kube/config > /dev/null
+chmod 600 ~/.kube/config
+```
+
+```
+# microk8s config prints the cluster credentials. We redirect them to the 
+# standard file. chmod 600 ensures only your user can read the certs.
+```
+
+Install Postgres into its own namespace. A namespace is a named compartment inside one cluster; we group data services in `data`:
+
+Create a values file to avoid leaking your database password into your shell history (`~/.bash_history`):
+
+```bash
+cat <<EOF > postgres-values.yaml
+auth:
+  postgresPassword: "mlflow-feast"
+EOF
+```
+
+```
+helm install postgres bitnami/postgresql \
+  --namespace data --create-namespace \
+  -f postgres-values.yaml
+```
+```
+# --create-namespace   : create `data` if missing.
+# --version            : chart pin, verified with this runbook.
+# auth.postgresPassword: superuser password. Phase 3 reuses it - remember it.
+```
+
+Watch it come up (`-w` streams updates; Ctrl+C once Running):
+
+```
+kubectl get pods -n data -w
+```
+
+Expected (pod names can vary slightly by chart version - yours is fine if it's Running):
+
+```
+NAME                    READY   STATUS    RESTARTS   AGE
+postgres-postgresql-0   1/1     Running   0          …
+```
+
+> **Note:** if `helm install` answers `cannot reuse a name that is still in use`,
+> that's good news: the release is already installed. Helm release names are
+> unique per namespace, and Helm won't silently overwrite one.
+>
+> ```
+> helm list -n data        # see what's installed
+> helm upgrade --install postgres bitnami/postgresql -n data -f postgres-values.yaml   # re-apply or change settings
+> helm uninstall postgres -n data                                            # remove and start over
+> ```
+
+Redis, same namespace. Single node, no auth - this is a local learning cluster; anywhere real, keep auth on:
+
+```
+helm install redis bitnami/redis \
+  --namespace data \
+  --set architecture=standalone \
+  --set auth.enabled=false \
+  # --version 19.5.5 
+```
+```
+# architecture=standalone: one Redis, no replication - we have one node.
+# Bitnami still calls it "master"; a pod/service named *-master is normal here.
+```
+
+Now see the whole data layer, pods and services:
+
+```
+kubectl get pods -n data
+kubectl get svc -n data
+```
+```
+# A Service is a stable DNS name + port in front of pods.
+# These two names are exactly what Feast will type in Phase 5.
+```
+
+Expected:
+
+```
+NAME               TYPE        CLUSTER-IP       PORT(S)
+postgres           ClusterIP   10.…             5432/TCP
+redis-master       ClusterIP   10.…             6379/TCP
+```
+
+Prove both actually accept connections. `exec` runs a command *inside* a pod - copy your pod names from `get pods`:
+
+```
+kubectl exec -n data postgres-postgresql-0 -- pg_isready -U postgres
+kubectl exec -n data redis-master-0 -- redis-cli ping
+```
+
+Expected: `accepting connections` and `PONG`.
+
+**Gate:** both pods `Running`, `pg_isready` OK, `PONG` received. The cluster now has a warehouse and a cache.
+
+## Troubleshooting: Resuming after a reboot or sleep
+
+If you close your laptop, Multipass will likely assign your VM a new IP address. MicroK8s hardcodes its internal TLS certificates to the IP it had when first installed. If `kubectl` throws `x509: certificate is valid for [old IP], not [new IP]`, the transport layer has drifted.
+
+Instead of wiping the cluster and losing your ML state, run this patch script inside the VM. It automatically detects the new IP, updates the certificate templates, rebinds the kubelet, and restarts the control plane without touching your persistent volumes:
+
+```bash
+# 1. Detect the new VM IP
+NEW_IP=$(hostname -I | awk '{print $1}')
+echo "Patching MicroK8s for new IP: $NEW_IP"
+
+# 2. Safely inject the IP into the [alt_names] section
+# Remove any old IP.100 entries to keep it idempotent
+sudo sed -i '/^IP\.100 =/d' /var/snap/microk8s/current/certs/csr.conf.template
+# Insert the new IP exactly one line below the [alt_names] header
+sudo sed -i "/^\[alt_names\]/a IP.100 = $NEW_IP" /var/snap/microk8s/current/certs/csr.conf.template
+
+# 3. Regenerate the API server certificate (Type 'y' and press Enter if prompted)
+sudo microk8s refresh-certs --cert server.crt
+
+# 4. Bind the kubelet explicitly to the new IP
+sudo sed -i '/--node-ip=/d' /var/snap/microk8s/current/args/kubelet
+echo "--node-ip=$NEW_IP" | sudo tee -a /var/snap/microk8s/current/args/kubelet > /dev/null
+
+# 5. Drop strict kubelet CA validation in the API server
+sudo sed -i 's/^--kubelet-certificate-authority=/# --kubelet-certificate-authority=/' /var/snap/microk8s/current/args/kube-apiserver
+
+# 6. Clear stale kubelet certs and restart the cluster
+sudo microk8s stop
+sudo rm -f /var/snap/microk8s/current/certs/kubelet.crt /var/snap/microk8s/current/certs/kubelet.key
+sudo microk8s start
+microk8s status --wait-ready
+
+# 7. Re-export credentials safely
+mkdir -p ~/.kube && microk8s config | tee ~/.kube/config > /dev/null && chmod 600 ~/.kube/config
+```
+
+## Phase 3 - MLflow (tracking + registry)
+
+Clone the repo inside the VM - from now on the runbook's files live where the commands run:
+
+```
+git clone https://github.com/Felix-Mutinda/kubernetes-for-ml-engineers
+cd kubernetes-for-ml-engineers
+```
+
+MLflow needs its own database. Create it; MLflow creates its tables itself on first start:
+
+```
+kubectl exec -n data postgres-postgresql-0 -- env PGPASSWORD=mlflow-feast psql -U postgres -c "CREATE DATABASE mlflow;"
+```
+```
+# Use YOUR postgres pod name from `kubectl get pods -n data` if it differs.
+# If this database is missing, the mlflow pod will CrashLoopBackOff - this is why.
+```
+
+Apply the manifest. `apply` means "make the cluster match this file" - from here on, the file is the truth:
+
+```
+kubectl apply -f manifests/mlflow.yaml
+```
+
+The manifest (shipped in the repo at `manifests/mlflow.yaml`):
+
+```yaml
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  name: mlflow-artifacts
+  namespace: data
+spec:
+  accessModes: ["ReadWriteOnce"]
+  storageClassName: microk8s-hostpath   # created by the hostpath-storage addon
+  resources:
+    requests:
+      storage: 5Gi
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: mlflow
+  namespace: data
+spec:
+  replicas: 1
+  selector:
+    matchLabels: {app: mlflow}
+  template:
+    metadata:
+      labels: {app: mlflow}
+    spec:
+      containers:
+        - name: mlflow
+          image: ghcr.io/mlflow/mlflow:v3.15.1
+          command: ["mlflow", "server"]
+          args:
+            - --host=0.0.0.0
+            - --port=5000
+            - --backend-store-uri=postgresql://postgres:mlflow-feast@postgres-postgresql.data.svc.cluster.local:5432/mlflow
+            - --default-artifact-root=/artifacts
+          volumeMounts:
+            - {name: artifacts, mountPath: /artifacts}
+          ports:
+            - containerPort: 5000
+      volumes:
+        - name: artifacts
+          persistentVolumeClaim:
+            claimName: mlflow-artifacts
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: mlflow
+  namespace: data
+spec:
+  selector: {app: mlflow}
+  ports:
+    - port: 5000
+      targetPort: 5000
+```
+```
+# backend-store-uri = Postgres -> run metadata survives pod restarts. That's the whole trick.
+#   The DNS name is the one Phase 2 discovered: `kubectl get svc -n data` printed
+#   `postgres-postgresql` (Bitnami appends -postgresql to the release name).
+#   If yours differs, edit the URI to match - discover, don't assume.
+# /artifacts PVC = model files live on the VM disk, not inside the container.
+```
+
+Watch your Deployment's pod (the `-l` flag selects by label):
+
+```
+kubectl get pods -n data -l app=mlflow -w
+```
+
+Open a tunnel. `port-forward` maps a local port to a cluster service; `--address 0.0.0.0` also lets your host browser reach it via the VM's IP (the second hop - laptop → VM → pod):
+
+```
+kubectl port-forward -n data svc/mlflow --address 0.0.0.0 5000:5000
+```
+
+In a second shell inside the VM, prove it answers:
+
+```
+curl -s -o /dev/null -w "%{http_code}\n" localhost:5000
+```
+
+Expected: `200`. Optional: on your host browser, open `http://<VM-IP>:5000` (IP from `multipass list`) - an empty MLflow UI. Phase 6 fills it.
+
+**Gate:** `200` from curl, or the UI in your browser. Tracking and a registry now exist, backed by Postgres.
