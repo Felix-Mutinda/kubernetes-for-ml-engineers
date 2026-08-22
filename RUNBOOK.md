@@ -467,3 +467,70 @@ Once all pods are green, open the UI tunnel. The service is `ml-pipeline-ui` on 
 **Gate:** Open `http://<VM-IP>:8080` in your host browser.
 You should see the fully functional **Kubeflow Pipelines UI**. This is the control plane your 
 pipeline will submit to in Phase 6.
+
+## Phase 5 - Feast and the Feature Pipeline (dbt)
+
+The ML pipeline repository (`fti-continuous-ml`) uses `dbt` to transform raw data into offline features in Postgres, and `Feast` to sync those features into the Redis online store. 
+
+The repository's configuration (`feature_store.yaml` and `dbt/profiles.yml`) is hardcoded to `localhost` to support local developer workflows. Instead of rewriting the repository to use Kubernetes DNS names (which breaks local development), we will use `kubectl port-forward` to bridge the cluster's services to the VM's localhost.
+
+### Step 1: Align the Database
+The repository expects a specific database (`fti_db`) and user (`fti_user`). Create them in the Postgres pod we built in Phase 2:
+
+```bash
+kubectl exec -n data postgres-postgresql-0 -- env PGPASSWORD=mlflow-feast psql -U postgres -c "CREATE USER fti_user WITH PASSWORD 'fti_password';"
+kubectl exec -n data postgres-postgresql-0 -- env PGPASSWORD=mlflow-feast psql -U postgres -c "CREATE DATABASE fti_db OWNER fti_user;"
+```
+
+### Step 2: Bridge the Cluster to Localhost
+Open two background tunnels. The `&` sends them to the background so your terminal remains usable. Your VM's `localhost:5432` and `localhost:6379` now point directly into the Kubernetes cluster:
+
+```bash
+kubectl port-forward -n data svc/postgres-postgresql 5432:5432 &
+kubectl port-forward -n data svc/redis-master 6379:6379 &
+```
+
+### Step 3: Install `uv` and Clone the Repository
+The repository uses `uv` (a fast Python package manager) to manage dependencies.
+
+```bash
+curl -LsSf https://astral.sh/uv/install.sh | sh
+source $HOME/.local/bin/env
+
+git clone https://github.com/Felix-Mutinda/fti-continuous-ml
+cd fti-continuous-ml
+uv sync
+```
+
+### Step 4: Build Offline Features (dbt)
+Ingest the synthetic retail data and run `dbt` to compute the point-in-time-correct rolling window features. Because of our port-forwards, `dbt` connects seamlessly to the Postgres pod.
+
+```bash
+uv run python data/ingest_data.py
+uv run dbt run --project-dir dbt --profiles-dir dbt
+```
+*(Expected: dbt will report `OK` for the feature models).*
+
+### Step 5: Materialize to the Online Store (Feast)
+Tell Feast to read the historical features from Postgres and push the latest values into Redis for low-latency serving.
+
+```bash
+# Register the feature definitions with the local registry
+uv run feast -c feast/ apply
+
+# Materialize the last ~2 years of data into Redis
+uv run feast -c feast/ materialize-incremental $(date -u +"%Y-%m-%dT%H:%M:%S")
+```
+
+### Step 6: Verify the Online Store
+In a second terminal window inside your VM, query Redis directly to prove the features arrived:
+
+```bash
+# Exec into the pod using the microk8s alias
+kubectl exec -n data redis-master-0 -- redis-cli dbsize
+```
+*(Expected: An integer greater than 0. The features are now live in Redis).*
+
+**Gate:** `dbt run` succeeds, `feast apply` succeeds, and `redis-cli dbsize` returns a count > 0. The feature store is fully wired and populated.
+
+***
