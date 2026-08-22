@@ -32,7 +32,7 @@ spec:
           emptyDir: {}                  # Temporary volume shared between init and main containers
       initContainers:
         - name: install-deps
-          image: python:3.11-slim
+          image: ghcr.io/mlflow/mlflow:v3.15.1 # MUST match the main container image
           # Install the Postgres driver into the shared volume, not the main image
           command: ["pip", "install", "--no-cache-dir", "psycopg2-binary", "--target", "/opt/mlflow-libs"]
           volumeMounts:
