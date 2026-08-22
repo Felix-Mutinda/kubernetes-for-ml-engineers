@@ -336,7 +336,7 @@ spec:
           env:
             # Tell Python to look for the driver in the shared volume
             - name: PYTHONPATH
-              value: "/opt/mlflow-libs"
+              value: "/opt/mlflow-libs:$PYTHONPATH"
           command: ["mlflow", "server"]
           args:
             - --host=0.0.0.0
@@ -403,3 +403,67 @@ curl -s -o /dev/null -w "%{http_code}\n" localhost:5000
 Expected: `200`. Optional: on your host browser, open `http://<VM-IP>:5000` (IP from `multipass list`) - an empty MLflow UI. Phase 6 fills it.
 
 **Gate:** `200` from curl, or the UI in your browser. Tracking and a registry now exist, backed by Postgres.
+
+## Phase 4 - Kubeflow Pipelines (the orchestrator)
+
+We are installing the official **development flavor** of Kubeflow Pipelines (KFP). 
+This sequence is taken directly from the [official Kubeflow installation docs](https://www.kubeflow.org/docs/components/pipelines/operator-guides/installation/). 
+It excludes heavy production components (Istio, Dex, multi-user isolation) to keep the VM 
+footprint under 6 GB. It deploys the pipeline engine, the UI, and **SeaweedFS** (which replaced MinIO in newer KFP versions) for artifact storage.
+
+### The MicroK8s Snap Bug & Standard `kubectl`
+Before we apply the manifests, we need to address a sharp edge. MicroK8s's bundled `kubectl` 
+crashes when Kustomize tries to `git fetch` remote GitHub URLs due to a C-library (`libpthread`) 
+confinement bug inside the snap environment. 
+
+To install from the official upstream URLs without downloading tarballs, we must install the 
+standard, standalone `kubectl` binary. Because we already exported the cluster credentials 
+to `~/.kube/config` in Phase 2, this new `kubectl` binary will automatically find and use 
+them. No extra setup is required.
+
+Install the standard `kubectl`:
+```bash
+sudo snap install kubectl --classic
+```
+
+### Step 1: Set the release pin
+```bash
+export PIPELINE_VERSION=2.17.0
+```
+
+### Step 2: Deploy cluster-scoped resources (CRDs)
+We use the standard `/snap/bin/kubectl` explicitly to bypass your Phase 1 alias and avoid the snap bug.
+```bash
+/snap/bin/kubectl apply -k "github.com/kubeflow/pipelines/manifests/kustomize/cluster-scoped-resources?ref=$PIPELINE_VERSION"
+```
+
+### Step 3: Wait for the API server to register the CRDs
+This `wait` command prevents the race condition where the workflow controller starts 
+before the `Workflow` custom resource actually exists in the cluster.
+```bash
+/snap/bin/kubectl wait --for condition=established --timeout=60s crd/applications.app.k8s.io
+```
+
+### Step 4: Deploy the lightweight "dev" environment
+```bash
+/snap/bin/kubectl apply -k "github.com/kubeflow/pipelines/manifests/kustomize/env/dev?ref=$PIPELINE_VERSION"
+```
+```
+# This installs the pipeline API, UI, SeaweedFS (for artifacts), and the Argo workflow 
+# controller. It takes 2-3 minutes to pull the images.
+```
+
+### Step 5: Watch and Verify
+Watch the pods come up. Wait until they all reach `Running` or `Completed`:
+```bash
+/snap/bin/kubectl get pods -n kubeflow -w
+```
+
+Once all pods are green, open the UI tunnel. The service is `ml-pipeline-ui` on port 80:
+```bash
+/snap/bin/kubectl port-forward -n kubeflow svc/ml-pipeline-ui 8080:80 --address 0.0.0.0
+```
+
+**Gate:** Open `http://<VM-IP>:8080` in your host browser.
+You should see the fully functional **Kubeflow Pipelines UI**. This is the control plane your 
+pipeline will submit to in Phase 6.
