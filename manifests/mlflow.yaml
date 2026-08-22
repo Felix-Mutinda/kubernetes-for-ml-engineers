@@ -52,6 +52,7 @@ spec:
             # Note: using the discovered DNS name from Phase 2
             - --backend-store-uri=postgresql://postgres:mlflow-feast@postgres-postgresql.data.svc.cluster.local:5432/mlflow
             - --default-artifact-root=/artifacts
+            - --allowed-hosts=*   # Bypass MLflow 3.x DNS rebinding protection for K8s internal hostnames
           volumeMounts:
             - name: artifacts
               mountPath: /artifacts

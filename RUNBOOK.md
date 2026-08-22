@@ -344,6 +344,7 @@ spec:
             # Note: using the discovered DNS name from Phase 2
             - --backend-store-uri=postgresql://postgres:mlflow-feast@postgres-postgresql.data.svc.cluster.local:5432/mlflow
             - --default-artifact-root=/artifacts
+            - --allowed-hosts=*
           volumeMounts:
             - name: artifacts
               mountPath: /artifacts
@@ -532,5 +533,110 @@ kubectl exec -n data redis-master-0 -- redis-cli dbsize
 *(Expected: An integer greater than 0. The features are now live in Redis).*
 
 **Gate:** `dbt run` succeeds, `feast apply` succeeds, and `redis-cli dbsize` returns a count > 0. The feature store is fully wired and populated.
+
+***
+
+## Phase 6 -  Running the Pipeline on Kubeflow
+
+In Phase 5, we ran `dbt` and `Feast` from the VM's command line, using `port-forward` to trick the tools into thinking the cluster services were running on `localhost`. That is how developers work on their laptops. 
+
+But in production, your ML workloads run *inside* the cluster as pods. Pods do not use `localhost` to talk to each other; they use the internal Kubernetes DNS names we discovered in Phase 2. 
+
+This final phase submits a real Kubeflow Pipeline. It will spin up a pod inside the cluster, reach out to Redis to count the features we materialized, and log that count to MLflow. If this pipeline turns green, you have proven that the orchestrator, the data layer, and the tracking layer are seamlessly connected.
+
+### Step 1: Expose the KFP API
+The KFP UI runs on port 80, but the Python SDK needs the API server, which runs on port 8888. Open a background tunnel to it:
+
+```bash
+kubectl port-forward -n kubeflow svc/ml-pipeline 8888:8888 &
+```
+
+### Step 2: Write the Verification Pipeline
+Create a file named `scripts/verify_pipeline.py` or navigate the repo kubernetes-for-ml-engineers we cloned in phase 3. 
+
+Notice the `packages_to_install` argument in the decorator - this is the KFP v2 way to install dependencies inside the pod without needing a custom image. Notice also that we use the exact internal DNS names (`redis-master.data.svc...` and `mlflow.data.svc...`) instead of `localhost`:
+
+```python
+# scripts/verify_pipeline.py
+from kfp import dsl, compiler
+from kfp import Client
+
+@dsl.component(
+    base_image="python:3.10-slim",
+    packages_to_install=["redis", "mlflow"]
+)
+def run_ml_workflow():
+    import redis
+    import mlflow
+
+    # 1. Connect to the Online Store (Redis) via K8s internal DNS
+    r = redis.Redis(host="redis-master.data.svc.cluster.local", port=6379)
+    keys = r.dbsize()
+    print(f"Connected to Redis. Found {keys} features in the online store.")
+
+    # 2. Connect to MLflow via K8s internal DNS
+    mlflow.set_tracking_uri("http://mlflow.data.svc.cluster.local:5000")
+    
+    with mlflow.start_run(run_name="kfp_infra_verification"):
+        mlflow.log_metric("features_in_store", keys)
+        print("Logged metric to MLflow successfully.")
+
+@dsl.pipeline(name="fti-verification-pipeline")
+def my_pipeline():
+    run_ml_workflow()
+
+if __name__ == "__main__":
+    # Compile to YAML
+    compiler.Compiler().compile(my_pipeline, package_path="pipeline.yaml")
+    
+    # Submit to the KFP API via the port-forward
+    client = Client(host="http://localhost:8888")
+    run = client.create_run_from_pipeline_package("pipeline.yaml", arguments={})
+    print(f"Run submitted! View it at: http://<VM-IP>:8080/#/runs")
+```
+
+### Step 3: Install the KFP SDK, Compile, and Submit
+Inside your VM, install the Kubeflow Pipelines SDK and run the script:
+
+```bash
+pip install kfp
+python scripts/verify_pipeline.py
+```
+
+### Step 4: The Visual Proof
+Open a browser on your host machine to the KFP UI (`http://<VM-IP>:8080`). Navigate to the **Runs** tab. 
+
+You will see `fti-verification-pipeline` executing. Click into the run, click on the `run-ml-workflow` node, and open the **Logs** tab. You will see the exact output:
+```text
+Connected to Redis. Found X features in the online store.
+Logged metric to MLflow successfully.
+```
+
+Now, open the MLflow UI (`http://<VM-IP>:5000`) in another tab. Click on the `Default` (or `kfp_infra_verification`) experiment. You will see the run, and the metric `features_in_store` with the exact count from Redis.
+
+**Gate:** The KFP run status turns **Succeeded** (green), and the metric is visible in the MLflow UI. 
+
+***
+
+## You Made It: The Seam
+
+You have built a complete, senior-grade ML platform from scratch. You didn't just install tools; you wired them together and proved the connections. 
+
+Here is what you actually accomplished, and how it maps to the real world:
+
+| What you built on your laptop | What it represents in production |
+|---|---|
+| **Multipass VM** | Your cloud VPC / compute environment |
+| **MicroK8s** | EKS, GKE, or AKS (the Kubernetes API is identical) |
+| **Bitnami Helm Charts** | Your enterprise Helm repository |
+| **InitContainer + PYTHONPATH** | Your CI/CD pipeline building immutable custom images |
+| **Port-forwards** | Your local developer proxies (e.g., `kubefwd`, `telepresence`) |
+| **Internal DNS (`data.svc.cluster.local`)** | How production workloads talk to each other securely |
+
+When you outgrow this local prototype, you do not rewrite your ML code. You simply change *where the Kubernetes API endpoint lives*. The manifests you wrote in this runbook will deploy to a managed cloud cluster with almost zero modifications. 
+
+That is the seam. The local prototype and the production system are the same architecture at different scales. 
+
+The END.
 
 ***
