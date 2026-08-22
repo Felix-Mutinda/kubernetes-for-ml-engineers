@@ -1,0 +1,58 @@
+# MLflow server, Postgres-backed, PVC artifacts
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  name: mlflow-artifacts
+  namespace: data
+spec:
+  accessModes: ["ReadWriteOnce"]
+  storageClassName: microk8s-hostpath   # created by the hostpath-storage addon
+  resources:
+    requests:
+      storage: 5Gi
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: mlflow
+  namespace: data
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app: mlflow
+  template:
+    metadata:
+      labels:
+        app: mlflow
+    spec:
+      containers:
+        - name: mlflow
+          image: ghcr.io/mlflow/mlflow:v3.15.1
+          command: ["mlflow", "server"]
+          args:
+            - --host=0.0.0.0
+            - --port=5000
+            - --backend-store-uri=postgresql://postgres:mlflow-feast@postgres-postgresql.data.svc.cluster.local:5432/mlflow
+            - --default-artifact-root=/artifacts
+          volumeMounts:
+            - name: artifacts
+              mountPath: /artifacts
+          ports:
+            - containerPort: 5000
+      volumes:
+        - name: artifacts
+          persistentVolumeClaim:
+            claimName: mlflow-artifacts
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: mlflow
+  namespace: data
+spec:
+  selector:
+    app: mlflow
+  ports:
+    - port: 5000
+      targetPort: 5000
