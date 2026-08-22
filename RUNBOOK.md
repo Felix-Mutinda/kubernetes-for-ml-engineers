@@ -290,6 +290,7 @@ kubectl apply -f manifests/mlflow.yaml
 The manifest (shipped in the repo at `manifests/mlflow.yaml`):
 
 ```yaml
+# MLflow server, Postgres-backed, PVC artifacts
 apiVersion: v1
 kind: PersistentVolumeClaim
 metadata:
@@ -315,23 +316,41 @@ spec:
     metadata:
       labels: {app: mlflow}
     spec:
-      containers:
-        - name: mlflow
-          image: ghcr.io/mlflow/mlflow:v3.15.1
-          command: ["mlflow", "server"]
-          args:
-            - --host=0.0.0.0
-            - --port=5000
-            - --backend-store-uri=postgresql://postgres:mlflow-feast@postgres-postgresql.data.svc.cluster.local:5432/mlflow
-            - --default-artifact-root=/artifacts
-          volumeMounts:
-            - {name: artifacts, mountPath: /artifacts}
-          ports:
-            - containerPort: 5000
       volumes:
         - name: artifacts
           persistentVolumeClaim:
             claimName: mlflow-artifacts
+        - name: shared-libs
+          emptyDir: {}                  # Temporary volume shared between init and main containers
+      initContainers:
+        - name: install-deps
+          image: ghcr.io/mlflow/mlflow:v3.15.1 # MUST match the main container image
+          # Install the Postgres driver into the shared volume, not the main image
+          command: ["pip", "install", "--no-cache-dir", "psycopg2-binary", "--target", "/opt/mlflow-libs"]
+          volumeMounts:
+            - name: shared-libs
+              mountPath: /opt/mlflow-libs
+      containers:
+        - name: mlflow
+          image: ghcr.io/mlflow/mlflow:v3.15.1
+          env:
+            # Tell Python to look for the driver in the shared volume
+            - name: PYTHONPATH
+              value: "/opt/mlflow-libs"
+          command: ["mlflow", "server"]
+          args:
+            - --host=0.0.0.0
+            - --port=5000
+            # Note: using the discovered DNS name from Phase 2
+            - --backend-store-uri=postgresql://postgres:mlflow-feast@postgres-postgresql.data.svc.cluster.local:5432/mlflow
+            - --default-artifact-root=/artifacts
+          volumeMounts:
+            - name: artifacts
+              mountPath: /artifacts
+            - name: shared-libs
+              mountPath: /opt/mlflow-libs
+          ports:
+            - containerPort: 5000
 ---
 apiVersion: v1
 kind: Service
@@ -352,7 +371,18 @@ spec:
 # /artifacts PVC = model files live on the VM disk, not inside the container.
 ```
 
-Watch your Deployment's pod (the `-l` flag selects by label):
+**Why an InitContainer?** The official MLflow image doesn't ship with Postgres drivers to keep it lightweight. Instead of building and pushing a custom image (which requires a registry), we use an `initContainer`. It runs *once* before the main pod starts, installs the driver into a shared `emptyDir` volume, and exits. The main MLflow container then reads the driver from that volume via `PYTHONPATH`. This is a production-grade pattern that keeps the main image immutable.
+
+> **Note:** Why use the exact same image for the `initContainer`? 
+> Packages like `psycopg2-binary` contain compiled C extensions. C extensions 
+> are strictly tied to the Python version they were built for. If you use a 
+> `python:3.11` image to install dependencies for a `python:3.10` application, 
+> the app will fail to load them. Using the same base image for both guarantees 
+> ABI (Application Binary Interface) compatibility.
+
+Watch your Deployment's pod. You will see the `install-deps` container run to completion, then the `mlflow` container start (the `-l` flag selects by label):
+
+
 
 ```
 kubectl get pods -n data -l app=mlflow -w
